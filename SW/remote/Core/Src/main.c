@@ -28,6 +28,8 @@
 #include <stdio.h>
 #include "led.h"
 #include "filter.h"
+#include "calib.h"
+#include "proto.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -64,6 +66,15 @@ typedef struct {
 
 #define ADC_FULL_SCALE  4095U            /* 12 位 ADC 满量程 */
 #define ADC_VREF_MV     3300U            /* ADC 参考电压 3.3V */
+
+/* 电池分压还原系数：R23=10K、R24=15K => 实际电压 = ADC 电压 * (10+15)/15 */
+#define VBAT_RATIO_NUM   25U
+#define VBAT_RATIO_DEN   15U
+
+/* 1: 打开 500ms 的 ASCII 调试打印；0: 关闭。
+   注意：USART1 现在跑二进制协议帧，ASCII 打印会和协议帧混在一条线上，
+   接 AGV 联调时必须为 0，只有纯串口助手调试时才改成 1。 */
+#define DEBUG_PRINT_EN   0U
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -74,6 +85,9 @@ typedef struct {
 /* Private variables ---------------------------------------------------------*/
 
 /* USER CODE BEGIN PV */
+/* ADC 的 DMA 句柄（adc.c 中定义），用于关掉 ADC DMA 中断 */
+extern DMA_HandleTypeDef hdma_adc1;
+
 /* DMA 循环采集缓冲区，顺序与 ADC 规则组一致：X / Y / VBAT */
 static uint16_t adcDmaBuf[ADC_CH_NUM];
 
@@ -105,7 +119,14 @@ static void Adc_InitAndStart(void);
 static void Adc_Update(void);
 static void Key_Update(void);
 static void Dip_Update(void);
+static uint32_t Vbat_Mv(void);
+#if DEBUG_PRINT_EN
 static void Print_Report(void);
+#endif
+
+/* 按键/拨码变化回调（实现放在文件后面，先留空待补充业务逻辑） */
+void OnKeyChanged(uint8_t newKey);
+void OnDipChanged(uint8_t newDip);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -174,8 +195,16 @@ int main(void)
   /* 启动 ADC 三通道连续扫描 + DMA 循环搬运 */
   Adc_InitAndStart();
 
+  /* 从 Flash 读标定参数（读不到有效数据就用默认值） */
+  Calib_Init();
+
+  /* 通信协议初始化：启动 USART1 的 DMA + 空闲中断接收 */
+  Proto_Init();
+
+#if DEBUG_PRINT_EN
   printf("\r\n[Remote] boot ok, ADC=3CH/DMA-Circular, print period=%ums\r\n",
          (unsigned int)PRINT_TICK_MS);
+#endif
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -186,8 +215,12 @@ int main(void)
 
     /* USER CODE BEGIN 3 */
     {
-      static uint32_t ledTick = 0U, adcTick = 0U, keyTick = 0U, printTick = 0U;
+      static uint32_t ledTick = 0U, adcTick = 0U, keyTick = 0U;
+#if DEBUG_PRINT_EN
+      static uint32_t printTick = 0U;
+#endif
       uint32_t now = HAL_GetTick();
+      proto_input_t in;
 
       if ((now - ledTick) >= LED_TICK_MS) {
         ledTick = now;
@@ -199,13 +232,27 @@ int main(void)
       }
       if ((now - keyTick) >= KEY_TICK_MS) {
         keyTick = now;
-        Key_Update();             /* 按键消抖 -> keyValue */
-        Dip_Update();             /* 拨码扫描 -> dipValue */
+        Key_Update();             /* 按键消抖 -> keyValue（变化时回调） */
+        Dip_Update();             /* 拨码扫描 -> dipValue（变化时回调） */
       }
+#if DEBUG_PRINT_EN
       if ((now - printTick) >= PRINT_TICK_MS) {
         printTick = now;
-        Print_Report();           /* 每 500ms 打印一次 */
+        Print_Report();           /* 每 500ms 打印一次（会与协议帧混线，联调时关掉） */
       }
+#endif
+
+      /* 协议：组帧/收发/100ms 节拍/应答判定都在内部完成，越勤调用越好 */
+      in.joyX   = Calib_MapX((uint16_t)adcFiltX);
+      in.joyY   = Calib_MapY((uint16_t)adcFiltY);
+      in.vbatMv = (uint16_t)Vbat_Mv();
+      in.key    = keyValue;
+      in.dip    = dipValue;
+      in.rawX   = adcRawX;
+      in.rawY   = adcRawY;
+      in.filtX  = (int16_t)adcFiltX;
+      in.filtY  = (int16_t)adcFiltY;
+      Proto_Poll(&in);
     }
     /* USER CODE END 3 */
   }
@@ -293,6 +340,12 @@ static void Adc_InitAndStart(void)
     Error_Handler();
   }
 
+  /* HAL_ADC_Start_DMA 内部会打开 DMA 的"传输完成/半传输"中断，
+     而 CubeMX 里又把 DMA1_Channel1 的 NVIC 打开了。三通道连续采集大约
+     每 20µs 就满一轮，若不关掉会变成每 20µs 进一次中断、把 CPU 打满
+     （本工程只需要循环缓冲区里的最新值，根本不需要 DMA 中断）。 */
+  __HAL_DMA_DISABLE_IT(&hdma_adc1, (DMA_IT_TC | DMA_IT_HT));
+
   HAL_Delay(2U);   /* 等 DMA 至少搬完一轮，缓冲区里才是有效采样值 */
 
   Filter_Preset(&joyXFilter, (int)adcDmaBuf[ADC_CH_X]);
@@ -346,49 +399,89 @@ static void Debounce_Update(debounce_t *d, uint8_t raw)
 
 static void Key_Update(void)
 {
-  Debounce_Update(&keyDeb, ReadActiveLowMask(keyPinMap, KEY_NUM));
-  keyValue = keyDeb.value;
+	uint8_t last = keyDeb.value;
+
+	Debounce_Update(&keyDeb, ReadActiveLowMask(keyPinMap, KEY_NUM));
+	keyValue = keyDeb.value;
+
+	/* 只有稳定值真正变化时才回调，抖动不会触发 */
+	if (keyValue != last) {
+		OnKeyChanged(keyValue);
+	}
 }
 
 static void Dip_Update(void)
 {
-  Debounce_Update(&dipDeb, ReadActiveLowMask(dipPinMap, DIP_NUM));
-  dipValue = dipDeb.value;
+	uint8_t last = dipDeb.value;
+
+	Debounce_Update(&dipDeb, ReadActiveLowMask(dipPinMap, DIP_NUM));
+	dipValue = dipDeb.value;
+
+	/* 拨码值同时是通信地址，变化时通知上层（回调里可决定是否重新报地址） */
+	if (dipValue != last) {
+		OnDipChanged(dipValue);
+	}
 }
 
-/* ===================== 串口打印 ===================== */
+/* ===================== 按键 / 拨码 变化回调 ===================== */
+/* 目前先留空，后续在这里补充业务逻辑（如单击/长按/组合键、地址变更指示等）。 */
+
+void OnKeyChanged(uint8_t newKey)
+{
+	(void)newKey;
+	/* TODO: 按键值变化处理，newKey 位定义：bit0~3=SW1~SW4，bit4=摇杆按键 */
+}
+
+void OnDipChanged(uint8_t newDip)
+{
+	(void)newDip;
+	/* TODO: 拨码开关变化处理，newDip 即通信地址（1~127，0 会被按 1 处理） */
+}
+
+/* ===================== 电池电压 ===================== */
+/* ADC 值 -> 电池实际电压(mV)。PA3 分压 R23=10K、R24=15K */
+static uint32_t Vbat_Mv(void)
+{
+	uint32_t mv;
+
+	mv = ((uint32_t)adcFiltVbat * ADC_VREF_MV) / ADC_FULL_SCALE;
+	mv = (mv * VBAT_RATIO_NUM) / VBAT_RATIO_DEN;
+	return mv;
+}
+
+/* ===================== 串口打印（调试用，默认关闭） ===================== */
+#if DEBUG_PRINT_EN
 /* 掩码转 '1'/'0' 字符串，最高位在左，方便对照丝印 */
 static void Bits_To_Str(uint8_t mask, uint8_t num, char *out)
 {
-  uint8_t i;
+	uint8_t i;
 
-  for (i = 0U; i < num; i++) {
-    out[i] = (char)(((mask & (uint8_t)(1U << (num - 1U - i))) != 0U) ? '1' : '0');
-  }
-  out[num] = '\0';
+	for (i = 0U; i < num; i++) {
+		out[i] = (char)(((mask & (uint8_t)(1U << (num - 1U - i))) != 0U) ? '1' : '0');
+	}
+	out[num] = '\0';
 }
 
 static void Print_Report(void)
 {
-  char keyBits[KEY_NUM + 1U];
-  char dipBits[DIP_NUM + 1U];
-  uint32_t vbatMv;
+	char keyBits[KEY_NUM + 1U];
+	char dipBits[DIP_NUM + 1U];
+	uint32_t vbatMv;
 
-  Bits_To_Str(keyValue, KEY_NUM, keyBits);
-  Bits_To_Str(dipValue, DIP_NUM, dipBits);
+	Bits_To_Str(keyValue, KEY_NUM, keyBits);
+	Bits_To_Str(dipValue, DIP_NUM, dipBits);
+	vbatMv = Vbat_Mv();
 
-  /* PA3 电池分压 R23=10K、R24=15K：实际电压 = ADC 电压 * (10+15)/15 */
-  vbatMv = ((uint32_t)adcFiltVbat * ADC_VREF_MV) / ADC_FULL_SCALE;
-  vbatMv = (vbatMv * 25U) / 15U;
-
-  printf("ADC X=%4d(%4d) Y=%4d(%4d) VBAT=%4d(%4d) %lumV | KEY=0x%02X[%s] | DIP=0x%02X[%s]\r\n",
-         (int)adcRawX, adcFiltX,
-         (int)adcRawY, adcFiltY,
-         (int)adcRawVbat, adcFiltVbat,
-         (unsigned long)vbatMv,
-         (unsigned int)keyValue, keyBits,
-         (unsigned int)dipValue, dipBits);
+	printf("ADC X=%4d(%4d) Y=%4d(%4d) VBAT=%4d(%4d) %lumV | KEY=0x%02X[%s] | DIP=0x%02X[%s] | CFG=%d\r\n",
+	         (int)adcRawX, adcFiltX,
+	         (int)adcRawY, adcFiltY,
+	         (int)adcRawVbat, adcFiltVbat,
+	         (unsigned long)vbatMv,
+	         (unsigned int)keyValue, keyBits,
+	         (unsigned int)dipValue, dipBits,
+	         (int)Proto_IsConfigMode());
 }
+#endif /* DEBUG_PRINT_EN */
 
 /* printf 重定向：syscalls.c 里的 _write() 会逐字节调用 __io_putchar() */
 int __io_putchar(int ch)
