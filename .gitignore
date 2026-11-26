@@ -5,3 +5,8 @@ SW/remote/MDK-ARM/DebufConfig/*
 SW/remote/MDK-ARM/remote/*
 SW/remote/MDK-ARM/RTE/*
 SW/remote/MDK-ARM/DebugConfig/remote_STM32F103C8_1.0.0.dbgconf
+
+# Keil MDK 用户界面 / 调试器生成文件（本机相关，不要纳入版本库）
+SW/remote/MDK-ARM/*.uvguix.*
+SW/remote/MDK-ARM/EventRecorderStub.scvd
+SW/remote/MDK-ARM/*.lst
