@@ -1,7 +1,7 @@
 /**
   ******************************************************************************
-  * @file    proto.c
-  * @brief   协议实现：组帧 / 解析 / 100ms 控制帧 / 应答判定 / 配置模式 / 标定指令
+  * @file    command.c
+  * @brief   通信协议实现：组帧 / 解析 / 100ms 控制帧 / 应答判定 / 配置模式 / 标定指令
   *
   * 接收链路：USART1 RX DMA（Normal 模式） + 空闲(IDLE)中断
   *   HAL_UARTEx_ReceiveToIdle_DMA() 每次空闲或收满都会回调，
@@ -13,13 +13,20 @@
   ******************************************************************************
   */
 
-#include "proto.h"
+#include "command.h"
+#include "adc_sample.h"
 #include "calib.h"
+#include "key.h"
 #include "led.h"
 #include "mb_crc16.h"
 #include "usart.h"
 
+#include <stdio.h>
 #include <string.h>
+
+#if DEBUG_PRINT_EN
+#define PRINT_TICK_MS      500U    /* 串口调试打印周期 */
+#endif
 
 /* ===================== 模式 ===================== */
 typedef enum {
@@ -28,7 +35,7 @@ typedef enum {
 } proto_mode_t;
 
 /* ===================== 内部状态 ===================== */
-static struct {
+typedef struct {
 	proto_mode_t mode;
 	uint8_t      localAddr;      /* 本机地址（拨码值，0 按 1） */
 	uint8_t      txSeq;          /* 上行帧序号，0~255 循环 */
@@ -40,9 +47,11 @@ static struct {
 	uint8_t      recoverCnt;     /* 连续应答成功次数 */
 	bool         linkLost;       /* 已判失联 */
 	uint16_t     cfgPeriodMs;    /* 配置上报周期 */
-} s_p;
+} command_state_t;
 
-static proto_stats_t s_stats;
+static command_state_t s_p;
+
+static command_stats_t s_stats;
 
 /* ===================== 缓冲区 ===================== */
 static uint8_t  s_rxChunk[PROTO_RX_CHUNK];  /* DMA 直接落地的缓冲 */
@@ -57,6 +66,11 @@ static uint32_t s_lastByteTick = 0U;
 static uint8_t  s_txFrame[PROTO_FRAME_MAX]; /* 组帧缓冲 */
 static uint8_t  s_lastTxFrame[PROTO_FRAME_MAX]; /* 上一帧已发出的内容，用于滤自回显 */
 static uint16_t s_lastTxLen = 0U;
+
+#if DEBUG_PRINT_EN
+static uint32_t s_printTick = 0U;
+static void Print_Report(void);
+#endif
 
 /* ===================== 小工具 ===================== */
 static void put_u16(uint8_t *p, uint16_t v)
@@ -75,9 +89,23 @@ static uint16_t get_u16(const uint8_t *p)
 	return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
 }
 
+/* 从各驱动模块采集本次上报所需的输入 */
+static void Command_BuildInput(command_input_t *in)
+{
+	in->joyX   = Calib_MapX((uint16_t)Adc_GetFiltX());
+	in->joyY   = Calib_MapY((uint16_t)Adc_GetFiltY());
+	in->vbatMv = Adc_GetVbatMv();
+	in->key    = Key_GetValue();
+	in->dip    = Key_GetDip();
+	in->rawX   = Adc_GetRawX();
+	in->rawY   = Adc_GetRawY();
+	in->filtX  = Adc_GetFiltX();
+	in->filtY  = Adc_GetFiltY();
+}
+
 /* ===================== 接收 ===================== */
 /* 启动/重启 USART1 的 DMA + 空闲中断接收，并关闭半传输中断 */
-static void Proto_StartRx(void)
+static void Command_StartRx(void)
 {
 	if (HAL_UARTEx_ReceiveToIdle_DMA(&huart1, s_rxChunk, PROTO_RX_CHUNK) != HAL_OK) {
 		return;
@@ -86,7 +114,7 @@ static void Proto_StartRx(void)
 	__HAL_DMA_DISABLE_IT(huart1.hdmarx, DMA_IT_HT);
 }
 
-static void Proto_PushByte(uint8_t b)
+static void Command_PushByte(uint8_t b)
 {
 	uint16_t next = (uint16_t)((s_fifoHead + 1U) & (PROTO_FIFO_SIZE - 1U));
 
@@ -108,10 +136,10 @@ void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size)
 	}
 
 	for (i = 0U; i < Size && i < PROTO_RX_CHUNK; i++) {
-		Proto_PushByte(s_rxChunk[i]);
+		Command_PushByte(s_rxChunk[i]);
 	}
 
-	Proto_StartRx();   /* 重新挂起，准备下一批 */
+	Command_StartRx();   /* 重新挂起，准备下一批 */
 }
 
 /* 串口错误（溢出/噪声/帧错）：中止接收后重新挂起，避免死等 */
@@ -123,11 +151,11 @@ void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
 
 	s_stats.rxErrCnt++;
 	(void)HAL_UART_AbortReceive(huart);
-	Proto_StartRx();
+	Command_StartRx();
 }
 
 /* ===================== 发送 ===================== */
-static void Proto_Send(uint8_t fc, uint8_t seq, const uint8_t *data, uint8_t dataLen)
+static void Command_Send(uint8_t fc, uint8_t seq, const uint8_t *data, uint8_t dataLen)
 {
 	uint8_t  len   = (uint8_t)(dataLen + 2U);   /* LEN = 功能码 + SEQ + 数据域 */
 	uint16_t total = (uint16_t)(len + 6U);      /* 整帧 = LEN + 6 */
@@ -157,13 +185,13 @@ static void Proto_Send(uint8_t fc, uint8_t seq, const uint8_t *data, uint8_t dat
 }
 
 /* 通用应答：功能码 = 请求码 | 0x80，数据域只有 1 字节状态 */
-static void Proto_SendAck(uint8_t reqFc, uint8_t seq, uint8_t status)
+static void Command_SendAck(uint8_t reqFc, uint8_t seq, uint8_t status)
 {
-	Proto_Send((uint8_t)(reqFc | PROTO_FC_ACK_MASK), seq, &status, 1U);
+	Command_Send((uint8_t)(reqFc | PROTO_FC_ACK_MASK), seq, &status, 1U);
 }
 
 /* 控制帧：摇杆 + 按键 + 电量(mV)，15 字节 */
-static void Proto_SendCtrl(const proto_input_t *in)
+static void Command_SendCtrl(const command_input_t *in)
 {
 	uint8_t d[7];
 	uint8_t seq;
@@ -177,12 +205,12 @@ static void Proto_SendCtrl(const proto_input_t *in)
 	s_p.pendingSeq = seq;
 	s_p.pendingAck = 1U;      /* 这一帧要等应答 */
 
-	Proto_Send(PROTO_FC_CTRL, seq, d, (uint8_t)sizeof(d));
+	Command_Send(PROTO_FC_CTRL, seq, d, (uint8_t)sizeof(d));
 	s_p.txSeq++;              /* 无论应答是否回来都继续递增，便于统计丢帧 */
 }
 
 /* 配置上报帧：原始值 + 滤波值 + 电量 + 按键 + 拨码，20 字节 */
-static void Proto_SendCfgReport(const proto_input_t *in)
+static void Command_SendCfgReport(const command_input_t *in)
 {
 	uint8_t d[12];
 
@@ -194,7 +222,7 @@ static void Proto_SendCfgReport(const proto_input_t *in)
 	d[10] = in->key;
 	d[11] = in->dip;
 
-	Proto_Send(PROTO_FC_CFG_REPORT, s_p.txSeq, d, (uint8_t)sizeof(d));
+	Command_Send(PROTO_FC_CFG_REPORT, s_p.txSeq, d, (uint8_t)sizeof(d));
 	s_p.txSeq++;
 }
 
@@ -231,7 +259,7 @@ static void Link_OnAckFail(void)
 }
 
 /* ===================== 模式切换 ===================== */
-static void Proto_EnterConfig(uint16_t periodMs)
+static void Command_EnterConfig(uint16_t periodMs)
 {
 	uint32_t now = HAL_GetTick();
 
@@ -245,7 +273,7 @@ static void Proto_EnterConfig(uint16_t periodMs)
 	Led_SetActionEx(LED_1, FLICKER, 100U, 0U);
 }
 
-static void Proto_LeaveConfig(void)
+static void Command_LeaveConfig(void)
 {
 	s_p.mode       = PROTO_MODE_NORMAL;
 	s_p.pendingAck = 0U;
@@ -257,10 +285,10 @@ static void Proto_LeaveConfig(void)
 }
 
 /* ===================== 帧解析 ===================== */
-static void Proto_Dispatch(void);
+static void Command_Dispatch(void);
 
 /* 逐字节喂入解析状态机 */
-static void Proto_FrameByte(uint8_t b, uint32_t now)
+static void Command_FrameByte(uint8_t b, uint32_t now)
 {
 	uint16_t ln;
 	uint16_t crcCalc, crcFrame;
@@ -312,7 +340,7 @@ static void Proto_FrameByte(uint8_t b, uint32_t now)
 	                      ((uint16_t)s_frameBuf[5U + ln] << 8));
 
 	if (crcCalc == crcFrame) {
-		Proto_Dispatch();
+		Command_Dispatch();
 	} else {
 		s_stats.crcErrCnt++;
 	}
@@ -321,13 +349,13 @@ static void Proto_FrameByte(uint8_t b, uint32_t now)
 }
 
 /* 从 FIFO 取字节解析，并处理帧内超时 */
-static void Proto_Parse(uint32_t now)
+static void Command_Parse(uint32_t now)
 {
 	while (s_fifoTail != s_fifoHead) {
 		uint8_t b = s_fifo[s_fifoTail];
 
 		s_fifoTail = (uint16_t)((s_fifoTail + 1U) & (PROTO_FIFO_SIZE - 1U));
-		Proto_FrameByte(b, now);
+		Command_FrameByte(b, now);
 	}
 
 	if (s_frameLen > 0U && (now - s_lastByteTick) >= PROTO_RX_GAP_MS) {
@@ -336,7 +364,7 @@ static void Proto_Parse(uint32_t now)
 }
 
 /* 分发已通过 CRC 校验的整帧 */
-static void Proto_Dispatch(void)
+static void Command_Dispatch(void)
 {
 	uint8_t  addr = s_frameBuf[2];
 	uint8_t  fc   = s_frameBuf[4];
@@ -400,18 +428,18 @@ static void Proto_Dispatch(void)
 
 		/* 先应答再切模式，保证上位机一定等得到回复 */
 		s_p.lastDownTick = now;
-		Proto_SendAck(PROTO_FC_ENTER_CFG, seq, PROTO_ST_OK);
-		Proto_EnterConfig(period);
+		Command_SendAck(PROTO_FC_ENTER_CFG, seq, PROTO_ST_OK);
+		Command_EnterConfig(period);
 		break;
 	}
 
 	case PROTO_FC_EXIT_CFG:                           /* 0x11 退出配置模式 */
 		s_p.lastDownTick = now;
 		if (s_p.mode != PROTO_MODE_CONFIG) {
-			Proto_SendAck(PROTO_FC_EXIT_CFG, seq, PROTO_ST_BAD_MODE);
+			Command_SendAck(PROTO_FC_EXIT_CFG, seq, PROTO_ST_BAD_MODE);
 		} else {
-			Proto_SendAck(PROTO_FC_EXIT_CFG, seq, PROTO_ST_OK);
-			Proto_LeaveConfig();
+			Command_SendAck(PROTO_FC_EXIT_CFG, seq, PROTO_ST_OK);
+			Command_LeaveConfig();
 		}
 		break;
 
@@ -421,7 +449,7 @@ static void Proto_Dispatch(void)
 
 		s_p.lastDownTick = now;
 		if (dataLen != 13U) {
-			Proto_SendAck(PROTO_FC_WRITE_CALIB, seq, PROTO_ST_BAD_LENGTH);
+			Command_SendAck(PROTO_FC_WRITE_CALIB, seq, PROTO_ST_BAD_LENGTH);
 			break;
 		}
 		p.xMin     = get_u16(&d[0]);
@@ -433,18 +461,18 @@ static void Proto_Dispatch(void)
 		p.deadzone = d[12];
 
 		st = Calib_Set(&p);                           /* 含区间校验 + 写 Flash + 读回校验 */
-		Proto_SendAck(PROTO_FC_WRITE_CALIB, seq, st);
+		Command_SendAck(PROTO_FC_WRITE_CALIB, seq, st);
 		break;
 	}
 
 	case PROTO_FC_FACTORY_RESET:                      /* 0x21 恢复出厂设置 */
 		s_p.lastDownTick = now;
 		if (dataLen != 0U) {
-			Proto_SendAck(PROTO_FC_FACTORY_RESET, seq, PROTO_ST_BAD_LENGTH);
+			Command_SendAck(PROTO_FC_FACTORY_RESET, seq, PROTO_ST_BAD_LENGTH);
 			break;
 		}
 		/* 擦一页 Flash 约 20ms，期间 CPU 停住、DMA 仍在收，回复会晚一点，属正常 */
-		Proto_SendAck(PROTO_FC_FACTORY_RESET, seq, Calib_ResetToDefault());
+		Command_SendAck(PROTO_FC_FACTORY_RESET, seq, Calib_ResetToDefault());
 		break;
 
 	case PROTO_FC_READ_CALIB: {                       /* 0x30 读标定参数 */
@@ -453,7 +481,7 @@ static void Proto_Dispatch(void)
 
 		s_p.lastDownTick = now;
 		if (dataLen != 0U) {
-			Proto_SendAck(PROTO_FC_READ_CALIB, seq, PROTO_ST_BAD_LENGTH);
+			Command_SendAck(PROTO_FC_READ_CALIB, seq, PROTO_ST_BAD_LENGTH);
 			break;
 		}
 		d2[0]  = PROTO_ST_OK;
@@ -465,22 +493,22 @@ static void Proto_Dispatch(void)
 		put_u16(&d2[11], p->yMax);
 		d2[13] = p->deadzone;
 		d2[14] = Calib_IsValid() ? 1U : 0U;           /* 0=用的是默认值，未标定 */
-		Proto_Send((uint8_t)(PROTO_FC_READ_CALIB | PROTO_FC_ACK_MASK), seq, d2,
-		           (uint8_t)sizeof(d2));
+		Command_Send((uint8_t)(PROTO_FC_READ_CALIB | PROTO_FC_ACK_MASK), seq, d2,
+		             (uint8_t)sizeof(d2));
 		break;
 	}
 
 	default:
 		if (fc < PROTO_FC_ACK_MASK) {                  /* 未知的请求码，回"不支持" */
 			s_p.lastDownTick = now;
-			Proto_SendAck(fc, seq, PROTO_ST_UNSUPPORTED);
+			Command_SendAck(fc, seq, PROTO_ST_UNSUPPORTED);
 		}
 		break;
 	}
 }
 
 /* ===================== 对外接口 ===================== */
-void Proto_Init(void)
+void Command_Init(void)
 {
 	memset(&s_p, 0, sizeof(s_p));
 	memset(&s_stats, 0, sizeof(s_stats));
@@ -495,31 +523,42 @@ void Proto_Init(void)
 	s_frameLen = 0U;
 	s_lastTxLen = 0U;
 
-	Proto_StartRx();
+	Command_StartRx();
+
+#if DEBUG_PRINT_EN
+	printf("\r\n[Remote] boot ok, ADC=3CH/DMA-Circular, print period=%ums\r\n",
+	       (unsigned int)PRINT_TICK_MS);
+#endif
 }
 
-void Proto_Poll(const proto_input_t *in)
+void Command_Poll(void)
 {
+	command_input_t in;
 	uint32_t now = HAL_GetTick();
 	uint8_t  a;
 
-	if (in == NULL) {
-		return;
-	}
+	Command_BuildInput(&in);
 
 	/* 地址跟随拨码实时变化：拨码全 0 时按地址 1 处理，避免整机无法通信 */
-	a = (uint8_t)(in->dip & 0x7FU);
+	a = (uint8_t)(in.dip & 0x7FU);
 	s_p.localAddr = (a == 0U) ? 1U : a;
 
-	Proto_Parse(now);
+	Command_Parse(now);
+
+#if DEBUG_PRINT_EN
+	if ((now - s_printTick) >= PRINT_TICK_MS) {
+		s_printTick = now;
+		Print_Report();           /* 会与协议帧混线，联调时关掉 */
+	}
+#endif
 
 	if (s_p.mode == PROTO_MODE_CONFIG) {
 		if ((now - s_p.lastDownTick) >= PROTO_CFG_TIMEOUT_MS) {
-			Proto_LeaveConfig();          /* 60s 无下行帧，自动退回正常模式 */
+			Command_LeaveConfig();        /* 60s 无下行帧，自动退回正常模式 */
 			return;
 		}
 		if ((now - s_p.txTick) >= s_p.cfgPeriodMs) {
-			Proto_SendCfgReport(in);
+			Command_SendCfgReport(&in);
 		}
 		return;
 	}
@@ -531,21 +570,60 @@ void Proto_Poll(const proto_input_t *in)
 	}
 
 	if ((now - s_p.txTick) >= PROTO_CTRL_PERIOD_MS) {
-		Proto_SendCtrl(in);
+		Command_SendCtrl(&in);
 	}
 }
 
-bool Proto_IsConfigMode(void)
+bool Command_IsConfigMode(void)
 {
 	return (s_p.mode == PROTO_MODE_CONFIG);
 }
 
-uint8_t Proto_GetAddress(void)
+uint8_t Command_GetAddress(void)
 {
 	return s_p.localAddr;
 }
 
-const proto_stats_t *Proto_GetStats(void)
+const command_stats_t *Command_GetStats(void)
 {
 	return &s_stats;
+}
+
+/* ===================== 串口打印（调试用，默认关闭） ===================== */
+#if DEBUG_PRINT_EN
+/* 掩码转 '1'/'0' 字符串，最高位在左，方便对照丝印 */
+static void Bits_To_Str(uint8_t mask, uint8_t num, char *out)
+{
+	uint8_t i;
+
+	for (i = 0U; i < num; i++) {
+		out[i] = (char)(((mask & (uint8_t)(1U << (num - 1U - i))) != 0U) ? '1' : '0');
+	}
+	out[num] = '\0';
+}
+
+static void Print_Report(void)
+{
+	char keyBits[KEY_NUM + 1U];
+	char dipBits[DIP_NUM + 1U];
+
+	Bits_To_Str(Key_GetValue(), KEY_NUM, keyBits);
+	Bits_To_Str(Key_GetDip(), DIP_NUM, dipBits);
+
+	printf("ADC X=%4d(%4d) Y=%4d(%4d) VBAT=%4d(%4d) %lumV | KEY=0x%02X[%s] | DIP=0x%02X[%s] | CFG=%d\r\n",
+	       (int)Adc_GetRawX(), (int)Adc_GetFiltX(),
+	       (int)Adc_GetRawY(), (int)Adc_GetFiltY(),
+	       (int)Adc_GetRawVbat(), (int)Adc_GetFiltVbat(),
+	       (unsigned long)Adc_GetVbatMv(),
+	       (unsigned int)Key_GetValue(), keyBits,
+	       (unsigned int)Key_GetDip(), dipBits,
+	       (int)Command_IsConfigMode());
+}
+#endif /* DEBUG_PRINT_EN */
+
+/* printf 重定向：syscalls.c 里的 _write() 会逐字节调用 __io_putchar() */
+int __io_putchar(int ch)
+{
+	HAL_UART_Transmit(&huart1, (uint8_t *)&ch, 1U, 100U);
+	return ch;
 }

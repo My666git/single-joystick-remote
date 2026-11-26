@@ -13,10 +13,12 @@
 #include "led.h"
 
 /* 引脚映射表：索引即 LED 编号 */
-static const struct {
+typedef struct {
 	GPIO_TypeDef *port;
 	uint16_t      pin;
-} ledPinMap[LED_MAX_NUM] = {
+}gpio_map_t;
+
+gpio_map_t ledPinMap[LED_MAX_NUM] = {
 	{ LED1_GPIO_Port, LED1_Pin },
 	{ LED2_GPIO_Port, LED2_Pin },
 	{ LED3_GPIO_Port, LED3_Pin },
@@ -26,7 +28,7 @@ static const struct {
 };
 
 /* 每颗 LED 的当前动作状态 */
-static _led_type ledTypes[LED_MAX_NUM] = { 0 };
+static _led_type ledTypes[LED_MAX_NUM];
 
 /* 引脚输出：低电平点亮 */
 static void Led_Write(uint8_t index, bool on)
@@ -112,10 +114,17 @@ void Led_SetAction(uint8_t index, LedActionMode action)
 	Led_SetActionEx(index, action, LED_DEFAULT_FREQ, times);
 }
 
-/* 周期调度：每 LED_TASK_DELAY 调用一次 */
+/* 周期调度：主循环频繁调用，内部按 LED_TASK_DELAY 自计时 */
 void Led_Control(void)
 {
+	static uint32_t s_lastTick = 0U;
+	uint32_t now = HAL_GetTick();
 	uint8_t i;
+
+	if ((now - s_lastTick) < LED_TASK_DELAY) {
+		return;
+	}
+	s_lastTick = now;
 
 	for (i = 0U; i < LED_MAX_NUM; i++) {
 		_led_type *led = &ledTypes[i];

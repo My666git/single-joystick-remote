@@ -12,7 +12,7 @@
   *
   * 使用方式（裸机）：
   *   1. 上电调用一次 Led_Init();
-  *   2. 主循环中每 10ms 调用一次 Led_Control();  (周期 = LED_TASK_DELAY)
+  *   2. 主循环中不断调用 Led_Control();  (内部按 LED_TASK_DELAY 自计时)
   *   3. 需要指示灯状态时调用 Led_SetAction() / Led_On() / Led_Off() / Led_Toggle()，
   *      这些函数只改状态、不阻塞，真正的引脚输出由 Led_Control() 统一刷新。
   ******************************************************************************
@@ -57,7 +57,7 @@ typedef struct {
 /* 初始化：全部熄灭，清空动作 */
 void Led_Init(void);
 
-/* 周期调用：建议每 LED_TASK_DELAY(10ms) 调一次，内部完成闪烁/计数逻辑并直写引脚 */
+/* 周期调用：主循环不断调用，内部按 LED_TASK_DELAY(10ms) 自计时并直写引脚 */
 void Led_Control(void);
 
 /* 设置动作（默认闪烁周期 LED_DEFAULT_FREQ） */

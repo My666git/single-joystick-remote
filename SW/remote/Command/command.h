@@ -1,24 +1,25 @@
 /**
   ******************************************************************************
-  * @file    proto.h
+  * @file    command.h
   * @brief   单摇杆遥控器 <-> AGV 串口通信协议（V1.1）
   *
   * 帧结构：帧头(2) + 地址(1) + LEN(1) + 功能码(1) + SEQ(1) + 数据域 + CRC16(2)
   *         整帧长度 = LEN + 6，CRC 为 MODBUS CRC16（低字节先发）
-  *         协议全文见 Doc/通信协议_单摇杆遥控器_V1.0.md
+  *         协议全文见 Doc/通信协议_单摇杆遥控器_V1.1.md
   *
-  * 地址：直接取拨码开关 TW1~TW7 的值（dipValue & 0x7F），全 0 时按 1 处理。
+  * 地址：直接取拨码开关 TW1~TW7 的值（dip & 0x7F），全 0 时按 1 处理。
   * 电量：毫伏（uint16），不是百分比。
   *
   * 上层只需要：
-  *   1. 上电调用一次 Proto_Init()；
-  *   2. 主循环里不断调用 Proto_Poll(&输入)，内部自己管 100ms 节拍、应答超时、失联判定；
-  *   3. 接收由 USART1 的 DMA + 空闲中断完成，回调实现在 proto.c 内，无需额外处理。
+  *   1. 上电调用一次 Command_Init()；
+  *   2. 主循环里不断调用 Command_Poll()，内部自己采集输入、管 100ms 节拍、
+  *      应答超时、失联判定；
+  *   3. 接收由 USART1 的 DMA + 空闲中断完成，回调实现在 command.c 内。
   ******************************************************************************
   */
 
-#ifndef __PROTO_H__
-#define __PROTO_H__
+#ifndef __COMMAND_H__
+#define __COMMAND_H__
 
 #include "main.h"
 #include <stdbool.h>
@@ -67,8 +68,13 @@
 #define PROTO_FRAME_MAX            40U    /* 最长帧 38B，缓冲区留余量 */
 #define PROTO_MAX_LEN              32U    /* LEN 字段合法上限 */
 
+/* ===================== 调试开关 ===================== */
+/* 1: 打开 500ms 的 ASCII 调试打印；0: 关闭。
+   注意：USART1 现在跑二进制协议帧，ASCII 打印会和协议帧混在一条线上，
+   接 AGV 联调时必须为 0，只有纯串口助手调试时才改成 1。 */
+#define DEBUG_PRINT_EN            0U
+
 /* ===================== 输入数据 ===================== */
-/* 由 main.c 每次 Poll 时填好，proto 只管组帧和时序 */
 typedef struct {
 	int16_t  joyX;        /* 已标定 X，-1000~+1000（0.1%） */
 	int16_t  joyY;        /* 已标定 Y */
@@ -79,7 +85,7 @@ typedef struct {
 	uint16_t rawY;        /* 摇杆 Y 原始 ADC 值 */
 	int16_t  filtX;       /* 摇杆 X 滤波后的 ADC 值 */
 	int16_t  filtY;       /* 摇杆 Y 滤波后的 ADC 值 */
-} proto_input_t;
+} command_input_t;
 
 /* ===================== 运行统计（调试用） ===================== */
 typedef struct {
@@ -92,22 +98,22 @@ typedef struct {
 	uint32_t echoCnt;     /* 自回显滤除帧数 */
 	uint32_t overflowCnt; /* 接收 FIFO 溢出字节数 */
 	uint32_t rxErrCnt;    /* 串口错误次数 */
-} proto_stats_t;
+} command_stats_t;
 
 /* ===================== 对外接口 ===================== */
 /* 上电初始化：清状态、启动 USART1 的 DMA + 空闲中断接收 */
-void Proto_Init(void);
+void Command_Init(void);
 
-/* 主循环调用（越勤越好，内部非阻塞自计时） */
-void Proto_Poll(const proto_input_t *in);
+/* 主循环调用（越勤越好）：内部采集 ADC/按键/拨码并自计时收发 */
+void Command_Poll(void);
 
 /* 当前是否处于配置模式（标定模式） */
-bool Proto_IsConfigMode(void);
+bool Command_IsConfigMode(void);
 
 /* 当前地址（拨码值 & 0x7F，全 0 时返回 1） */
-uint8_t Proto_GetAddress(void);
+uint8_t Command_GetAddress(void);
 
 /* 取统计信息 */
-const proto_stats_t *Proto_GetStats(void);
+const command_stats_t *Command_GetStats(void);
 
-#endif /* __PROTO_H__ */
+#endif /* __COMMAND_H__ */

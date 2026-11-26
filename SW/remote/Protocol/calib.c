@@ -10,10 +10,11 @@
   */
 
 #include "calib.h"
+#include "flash.h"
 #include "mb_crc16.h"
 #include <string.h>
 
-#define CALIB_FLASH_ADDR     0x0800FC00U   /* 最后 1KB 页 */
+#define CALIB_FLASH_ADDR     FLASH_LAST_PAGE_ADDR   /* 最后 1KB 页 */
 #define CALIB_MAGIC          0x43414C31U   /* "CAL1" */
 #define CALIB_VERSION        0x0001U
 #define CALIB_CRC_LEN        20U           /* magic+version+6*2+deadzone = 20 字节 */
@@ -87,52 +88,30 @@ static bool params_in_range(const calib_params_t *p)
 	return true;
 }
 
-/* 擦除 + 按半字写入 + 读回校验 */
+/* 擦除 + 按半字写入 + 读回校验（底层 Flash 操作见 Driver/flash.c） */
 static uint8_t store_write(const calib_params_t *p)
 {
 	calib_store_t st;
 	calib_store_t verify;
-	FLASH_EraseInitTypeDef erase;
-	uint32_t pageError = 0U;
-	uint16_t i;
-	uint8_t ret = CALIB_OK;
+	flash_status_t fs;
 
 	store_from_params(&st, p);
 
-	HAL_FLASH_Unlock();
-
-	erase.TypeErase   = FLASH_TYPEERASE_PAGES;
-	erase.Banks       = FLASH_BANK_1;
-	erase.PageAddress = CALIB_FLASH_ADDR;
-	erase.NbPages     = 1U;
-	if (HAL_FLASHEx_Erase(&erase, &pageError) != HAL_OK) {
-		ret = CALIB_ERR_FLASH;
+	fs = Flash_ErasePage(CALIB_FLASH_ADDR);
+	if (fs == FLASH_OK) {
+		fs = Flash_Write(CALIB_FLASH_ADDR, &st, (uint16_t)sizeof(st));
 	}
 
-	if (ret == CALIB_OK) {
-		for (i = 0U; i < (uint16_t)sizeof(st); i += 2U) {
-			uint16_t half;
-			memcpy(&half, ((const uint8_t *)&st) + i, 2U);
-			if (HAL_FLASH_Program(FLASH_TYPEPROGRAM_HALFWORD,
-			                      CALIB_FLASH_ADDR + i, (uint32_t)half) != HAL_OK) {
-				ret = CALIB_ERR_FLASH;
-				break;
-			}
-		}
-	}
-
-	HAL_FLASH_Lock();
-
-	/* 读回校验：只有魔数、CRC 都对上才算写成功 */
-	if (ret == CALIB_OK) {
-		memcpy(&verify, (const void *)CALIB_FLASH_ADDR, sizeof(verify));
+	/* 读回校验：只有魔数、版本、CRC 都对上才算写成功 */
+	if (fs == FLASH_OK) {
+		Flash_Read(CALIB_FLASH_ADDR, &verify, (uint16_t)sizeof(verify));
 		if (verify.magic != CALIB_MAGIC || verify.version != CALIB_VERSION ||
 		    verify.crc != usMBCRC16((unsigned char *)&verify, CALIB_CRC_LEN)) {
-			ret = CALIB_ERR_FLASH;
+			fs = FLASH_ERR_PROGRAM;
 		}
 	}
 
-	return ret;
+	return (fs == FLASH_OK) ? CALIB_OK : CALIB_ERR_FLASH;
 }
 
 /* 单轴映射：raw -> -1000~+1000，含限幅与死区 */
@@ -181,11 +160,13 @@ void Calib_SetDefaults(calib_params_t *p)
 
 void Calib_Init(void)
 {
-	const calib_store_t *st = (const calib_store_t *)CALIB_FLASH_ADDR;
+	calib_store_t st;
 
-	if (st->magic == CALIB_MAGIC && st->version == CALIB_VERSION &&
-	    st->crc == usMBCRC16((unsigned char *)st, CALIB_CRC_LEN)) {
-		params_from_store(st, &s_params);
+	Flash_Read(CALIB_FLASH_ADDR, &st, (uint16_t)sizeof(st));
+
+	if (st.magic == CALIB_MAGIC && st.version == CALIB_VERSION &&
+	    st.crc == usMBCRC16((unsigned char *)&st, CALIB_CRC_LEN)) {
+		params_from_store(&st, &s_params);
 		s_valid = true;
 	} else {
 		Calib_SetDefaults(&s_params);

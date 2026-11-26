@@ -1,3 +1,7 @@
 
 /SW/remote/Debug
 /SW/remote/Drivers
+SW/remote/MDK-ARM/DebufConfig/*
+SW/remote/MDK-ARM/remote/*
+SW/remote/MDK-ARM/RTE/*
+SW/remote/MDK-ARM/DebugConfig/remote_STM32F103C8_1.0.0.dbgconf
