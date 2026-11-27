@@ -30,6 +30,7 @@
 #include "adc_sample.h"
 #include "calib.h"
 #include "command.h"
+#include "lora.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -112,6 +113,9 @@ int main(void)
 
   /* 通信协议初始化：启动 USART1 的 DMA + 空闲中断接收 */
   Command_Init();
+
+  /* LoRa 模块地址 = 拨码值：上电按拨码同步一次（约 0.2~1.2 s，内部走 AT 配置模式） */
+  Lora_Init();
   /* USER CODE END 2 */
 
   /* Infinite loop */

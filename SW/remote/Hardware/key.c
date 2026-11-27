@@ -9,6 +9,7 @@
   */
 
 #include "key.h"
+#include "lora.h"
 
 /* 引脚映射：缺省有效电平为低（按键按下 / 拨码合上） */
 typedef struct {
@@ -147,6 +148,11 @@ uint8_t Key_GetDip(void)
 	return s_dipValue;
 }
 
+uint8_t Key_GetDipRaw(void)
+{
+	return ReadActiveLowMask(dipPinMap, DIP_NUM);
+}
+
 /* ===================== 变化回调 ===================== */
 /* 目前先留空，后续在这里补充业务逻辑（如单击/长按/组合键、地址变更指示等）。 */
 
@@ -158,6 +164,7 @@ void OnKeyChanged(uint8_t newKey)
 
 void OnDipChanged(uint8_t newDip)
 {
-	(void)newDip;
-	/* TODO: 拨码开关变化处理，newDip 即通信地址（1~127，0 会被按 1 处理） */
+	/* 拨码即遥控器 ID：变化时立即把 LoRa 模块地址切过去（约 0.4~0.6 s，期间无线短暂停发）。
+	   模块没应答时只影响模块层地址，协议帧里的"地址"字节照旧随拨码变化，通信不会断。 */
+	(void)Lora_SetId(Lora_IdFromDip(newDip));
 }

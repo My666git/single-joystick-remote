@@ -38,6 +38,9 @@ uint8_t Key_GetValue(void);
 /* 当前稳定拨码值：bit0~6 = TW1~TW7，1 = 拨码合上 */
 uint8_t Key_GetDip(void);
 
+/* 直接读拨码引脚（不做消抖）：上电瞬间就要用，因为消抖要 60ms 才出稳定值 */
+uint8_t Key_GetDipRaw(void);
+
 /* 变化回调：在 key.c 中留空，业务逻辑在此补充 */
 void OnKeyChanged(uint8_t newKey);
 void OnDipChanged(uint8_t newDip);

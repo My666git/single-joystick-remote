@@ -127,4 +127,11 @@ uint8_t Command_GetAgvMode(void);
 /* 取统计信息 */
 const command_stats_t *Command_GetStats(void);
 
+/* ========== 串口借用（给 LoRa 模块的 AT 配置用，只由 lora.c 调用） ========== */
+/* 关掉 USART1 的 DMA 接收并把解析器复位，串口交给调用者独占 */
+void Command_LoraLock(void);
+
+/* 归还串口：重新挂 DMA 接收，下一帧控制帧从此刻重新计时 */
+void Command_LoraUnlock(void);
+
 #endif /* __COMMAND_H__ */

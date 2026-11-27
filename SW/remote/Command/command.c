@@ -615,6 +615,28 @@ const command_stats_t *Command_GetStats(void)
 	return &s_stats;
 }
 
+/* ===================== 串口借用（LoRa 模块 AT 配置） ===================== */
+/* 配置模块地址时串口要跑 ASCII 的 AT 指令，先停掉 DMA 接收和解析，
+   避免 AT 应答被当成协议字节塞进 FIFO、也避免我们的帧混进 AT 指令里 */
+void Command_LoraLock(void)
+{
+	(void)HAL_UART_AbortReceive(&huart1);
+
+	s_fifoHead = 0U;
+	s_fifoTail = 0U;
+	s_frameLen = 0U;
+}
+
+/* 配置完归还串口：重新挂接收，并让下一个控制帧从现在重新计时
+   （配置期间无线是停的，不能马上补发一帧，否则节拍会错乱） */
+void Command_LoraUnlock(void)
+{
+	s_p.pendingAck = 0U;
+	s_p.txTick      = HAL_GetTick();
+	s_frameLen      = 0U;
+	Command_StartRx();
+}
+
 /* ===================== 串口打印（调试用，默认关闭） ===================== */
 #if DEBUG_PRINT_EN
 /* 掩码转 '1'/'0' 字符串，最高位在左，方便对照丝印 */
