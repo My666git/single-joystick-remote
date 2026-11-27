@@ -9,6 +9,8 @@
   *
   * 地址：直接取拨码开关 TW1~TW7 的值（dip & 0x7F），全 0 时按 1 处理。
   * 电量：毫伏（uint16），不是百分比。
+ * 0x81 控制应答数据域：状态(1 字节) + AGV 工作模式(1 字节)，
+ *   模式 1=自动、2=手动、3=定距，0=未知。
   *
   * 上层只需要：
   *   1. 上电调用一次 Command_Init()；
@@ -50,6 +52,12 @@
 #define PROTO_ST_BAD_MODE         0x05U   /* 当前模式不允许 */
 #define PROTO_ST_BUSY             0x06U   /* 忙 */
 #define PROTO_ST_FLASH_ERR        0x08U   /* Flash 操作失败 */
+
+/* ===================== AGV 工作模式（0x81 第 2 个数据字节） ===================== */
+#define PROTO_AGV_MODE_UNKNOWN    0U      /* 未知 / 未收到模式 */
+#define PROTO_AGV_MODE_AUTO       1U      /* 自动 */
+#define PROTO_AGV_MODE_MANUAL     2U      /* 手动：LED2 常亮 */
+#define PROTO_AGV_MODE_FIXED      3U      /* 定距 */
 
 /* ===================== 时序与容量 ===================== */
 #define PROTO_CTRL_PERIOD_MS      100U    /* 控制帧周期 */
@@ -112,6 +120,9 @@ bool Command_IsConfigMode(void);
 
 /* 当前地址（拨码值 & 0x7F，全 0 时返回 1） */
 uint8_t Command_GetAddress(void);
+
+/* 最近一次 0x81 应答中的 AGV 工作模式（PROTO_AGV_MODE_xxx，未知返回 0） */
+uint8_t Command_GetAgvMode(void);
 
 /* 取统计信息 */
 const command_stats_t *Command_GetStats(void);

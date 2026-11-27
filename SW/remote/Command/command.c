@@ -46,6 +46,7 @@ typedef struct {
 	uint8_t      lostCnt;        /* 连续应答失败次数 */
 	uint8_t      recoverCnt;     /* 连续应答成功次数 */
 	bool         linkLost;       /* 已判失联 */
+	uint8_t      agvMode;        /* AGV 工作模式（来自 0x81 应答） */
 	uint16_t     cfgPeriodMs;    /* 配置上报周期 */
 } command_state_t;
 
@@ -226,6 +227,21 @@ static void Command_SendCfgReport(const command_input_t *in)
 	s_p.txSeq++;
 }
 
+/* ===================== AGV 工作模式 ===================== */
+/* 记录 AGV 模式：手动模式 LED2 常亮，其余模式熄灭 */
+static void Command_SetAgvMode(uint8_t mode)
+{
+	if (mode < PROTO_AGV_MODE_AUTO || mode > PROTO_AGV_MODE_FIXED) {
+		mode = PROTO_AGV_MODE_UNKNOWN;     /* 非法值按未知处理 */
+	}
+	if (s_p.agvMode == mode) {
+		return;
+	}
+
+	s_p.agvMode = mode;
+	Led_SetAction(LED_2, (mode == PROTO_AGV_MODE_MANUAL) ? ALWAYS_ON : ALWAYS_OFF);
+}
+
 /* ===================== 链路状态 ===================== */
 static void Link_OnAckOk(void)
 {
@@ -237,10 +253,6 @@ static void Link_OnAckOk(void)
 	}
 	if (s_p.linkLost && s_p.recoverCnt >= PROTO_RECOVER_CNT) {
 		s_p.linkLost = false;
-		Led_On(LED_2);          /* LED2 常亮 = 链路正常 */
-	}
-	if (!s_p.linkLost) {
-		Led_On(LED_2);
 	}
 }
 
@@ -254,7 +266,8 @@ static void Link_OnAckFail(void)
 	}
 	if (!s_p.linkLost && s_p.lostCnt >= PROTO_LOST_CNT) {
 		s_p.linkLost = true;
-		Led_SetActionEx(LED_2, FLICKER, 200U, 0U);   /* LED2 快闪 = 失联 */
+		/* 失联后 AGV 模式已不可信：回到未知，LED2 熄灭 */
+		Command_SetAgvMode(PROTO_AGV_MODE_UNKNOWN);
 	}
 }
 
@@ -398,6 +411,11 @@ static void Command_Dispatch(void)
 		break;
 
 	case PROTO_FC_CTRL | PROTO_FC_ACK_MASK:          /* 0x81 控制应答 */
+		/* 数据域：状态(1) + AGV 工作模式(1)。旧设备只有状态时按未知处理。 */
+		if (dataLen >= 2U && d[0] == PROTO_ST_OK) {
+			Command_SetAgvMode(d[1]);
+		}
+
 		if (dataLen >= 1U && s_p.pendingAck && seq == s_p.pendingSeq) {
 			s_p.pendingAck = 0U;
 			if (d[0] == PROTO_ST_OK) {
@@ -516,7 +534,10 @@ void Command_Init(void)
 
 	s_p.mode        = PROTO_MODE_NORMAL;
 	s_p.localAddr   = 1U;
+	s_p.agvMode     = PROTO_AGV_MODE_UNKNOWN;
 	s_p.cfgPeriodMs = PROTO_CFG_PERIOD_DEF_MS;
+
+	Led_SetAction(LED_2, ALWAYS_OFF);   /* 未收到 AGV 模式前保持熄灭 */
 
 	s_fifoHead = 0U;
 	s_fifoTail = 0U;
@@ -582,6 +603,11 @@ bool Command_IsConfigMode(void)
 uint8_t Command_GetAddress(void)
 {
 	return s_p.localAddr;
+}
+
+uint8_t Command_GetAgvMode(void)
+{
+	return s_p.agvMode;
 }
 
 const command_stats_t *Command_GetStats(void)
