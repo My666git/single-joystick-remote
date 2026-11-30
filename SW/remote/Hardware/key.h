@@ -5,7 +5,7 @@
   *
   * 硬件约定：
   *   - SW1~SW4、SELECT（摇杆自带按键）低电平有效；
-  *   - TW1~TW7 拨码合上时引脚为低电平。
+  *   - TW1~TW6 拨码合上时引脚为低电平（当前硬件为 6 档，TW7 后续从 PCB 去掉）。
   *
   * 使用方式：
   *   1. 上电调用一次 Key_Init()；
@@ -21,7 +21,7 @@
 #include <stdint.h>
 
 #define KEY_NUM         5U      /* SW1~SW4 + 摇杆按键(SELECT) */
-#define DIP_NUM         7U      /* TW1~TW7 */
+#define DIP_NUM         6U      /* TW1~TW6（当前 6 档拨码；TW7 后续从 PCB 去掉） */
 
 #define KEY_TICK_MS     20U     /* 按键/拨码扫描周期 */
 #define KEY_STABLE_CNT  3U      /* 连续 3 次一致(60ms) 认为稳定 */
@@ -35,7 +35,7 @@ void Key_Poll(void);
 /* 当前稳定按键值：bit0~3 = SW1~SW4，bit4 = 摇杆按键，1 = 按下 */
 uint8_t Key_GetValue(void);
 
-/* 当前稳定拨码值：bit0~6 = TW1~TW7，1 = 拨码合上 */
+/* 当前稳定拨码值：bit0~5 = TW1~TW6，1 = 拨码合上（有效范围 0~63） */
 uint8_t Key_GetDip(void);
 
 /* 直接读拨码引脚（不做消抖）：上电瞬间就要用，因为消抖要 60ms 才出稳定值 */

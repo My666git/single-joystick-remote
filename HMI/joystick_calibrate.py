@@ -8,7 +8,9 @@
 使用流程：
     1. 用 USB-485 转接器接遥控器的 RS485 侧，115200-8N1，打开串口；
     2. 点"进入配置模式"（遥控器改发 0x02，上报 ADC 原始值+滤波值）；
-    3. 依次记录  X/Y 中位、X/Y 最小、X/Y 最大（每个点自动取多帧、去极值后平均）；
+       收到第一帧 0x02 后开始 10 秒自动采集：该帧记为中位，10 秒内自动统计
+       X/Y 最小值/最大值并填入标定点；采集时先保持摇杆居中，再把摇杆推到极限；
+    3. 如需微调，可对单个点再点"记录"（取多帧、去极值后平均）；
     4. 点"写入标定"把参数写进遥控器 Flash（掉电保持）；
     5. 点"退出配置模式"恢复控制帧发送。
 
@@ -25,6 +27,7 @@ import datetime
 import struct
 import sys
 import threading
+import time
 from typing import Optional
 
 import serial
@@ -34,8 +37,8 @@ from PySide6.QtCore import QThread, Qt, QTimer, Signal, Slot
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QGridLayout, QGroupBox, QHBoxLayout, QLabel,
-    QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QSizePolicy,
-    QSpinBox, QVBoxLayout, QWidget,
+    QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
+    QSizePolicy, QSpinBox, QVBoxLayout, QWidget,
 )
 
 # ============================================================================
@@ -90,7 +93,7 @@ def crc16(data: bytes) -> int:
 
 def build_frame(addr: int, fc: int, seq: int, data: bytes = b"") -> bytes:
     payload = bytes([fc, seq]) + data
-    raw = bytes([HEAD0, HEAD1, addr & 0x7F, len(payload)]) + payload
+    raw = bytes([HEAD0, HEAD1, addr & 0x3F, len(payload)]) + payload   # 当前 6 位拨码
     crc = crc16(raw)
     return raw + bytes([crc & 0xFF, (crc >> 8) & 0xFF])
 
@@ -396,6 +399,9 @@ class ScopeWidget(QWidget):
 class MainWindow(QMainWindow):
     SAMPLE_COUNT = 15                 # 每个标定点采多少帧（100ms 一帧 ≈ 1.5s）
     KEEPALIVE_MS = 30000              # 固件 60s 无下行帧自动退出配置模式，这里 30s 保活
+    AUTO_CALIB_SECONDS = 10.0         # 进入配置模式后自动采集 ADC 的时长
+    AUTO_WAIT_TIMEOUT = 3.0           # 等待第一帧 0x02 的超时时间
+    ENTER_CFG_RETRIES = 2             # 没收到 0x90 时重发 0x10 的次数（LoRa 启动配置期间会丢帧）
 
     def __init__(self) -> None:
         super().__init__()
@@ -414,6 +420,16 @@ class MainWindow(QMainWindow):
         self._collect_need = 0
         self._collect_kind = ""
         self._warned_config = False
+
+        # 进入配置模式后的 10 秒自动采集
+        self._auto_pending = False        # 已发 0x10，等待第一帧 0x02
+        self._auto_wait_start = 0.0
+        self._auto_active = False         # 收到首帧 0x02，10 秒计时中
+        self._auto_start = 0.0
+        self._auto_samples: list[tuple[int, int]] = []
+        self._auto_mid: Optional[tuple[int, int]] = None
+        self._enter_ack_ok = False        # 是否收到 0x90 成功应答
+        self._enter_retry = 0             # 已重发 0x10 的次数
 
         self._build_ui()
         self._build_worker()
@@ -447,9 +463,10 @@ class MainWindow(QMainWindow):
 
         bar.addWidget(QLabel("遥控器地址"))
         self.addr_spin = QSpinBox()
-        self.addr_spin.setRange(1, 127)
+        self.addr_spin.setRange(1, 63)
         self.addr_spin.setValue(1)
-        self.addr_spin.setToolTip("拨码开关 TW1~TW7 组成的值（0 会被固件按 1 处理）")
+        self.addr_spin.setToolTip(
+            "6 位拨码开关 TW1~TW6 组成的值（1~63，0 会被固件按 1 处理）")
         bar.addWidget(self.addr_spin)
 
         self.connect_btn = QPushButton("打开串口")
@@ -497,6 +514,16 @@ class MainWindow(QMainWindow):
         self.mode_label = QLabel("当前：正常模式（遥控器在发控制帧）")
         self.mode_label.setWordWrap(True)
         mode_layout.addWidget(self.mode_label)
+
+        self.auto_progress = QProgressBar()
+        self.auto_progress.setRange(0, 100)
+        self.auto_progress.setValue(0)
+        self.auto_progress.setFormat("自动采集 %p%")
+        self.auto_progress.setToolTip(
+            "点击“进入配置模式”后自动采集 10 秒 ADC：\n"
+            "第一帧作为中位，10 秒内 X/Y 的最小值/最大值自动填入标定点。")
+        self.auto_progress.setVisible(False)
+        mode_layout.addWidget(self.auto_progress)
         right.addWidget(mode_box)
 
         # 标定点
@@ -559,7 +586,9 @@ class MainWindow(QMainWindow):
         self.preview.setMinimumHeight(38)
         right.addWidget(self.preview)
 
-        hint = QLabel("记录时保持摇杆静止约 1.5 秒；中位与最小/最大间距必须大于 50。")
+        hint = QLabel(
+            "收到首帧 0x02 后自动采集 10 秒：先保持摇杆居中，再把摇杆推到各方向极限；"
+            "手动记录时保持静止约 1.5 秒。中位与最小/最大间距必须大于 50。")
         hint.setWordWrap(True)
         right.addWidget(hint)
         right.addStretch(1)
@@ -602,6 +631,10 @@ class MainWindow(QMainWindow):
             QComboBox, QSpinBox, QPlainTextEdit {
                 background:#161a1f; border:1px solid #2f3742; border-radius:5px;
                 padding:4px 6px; }
+            QProgressBar { background:#161a1f; border:1px solid #2f3742;
+                           border-radius:5px; text-align:center; color:#cfd6e0;
+                           min-height:18px; }
+            QProgressBar::chunk { background:#3b82f6; border-radius:4px; }
             QLabel { background:transparent; color:#cfd6e0; }
             QLabel#readout { background:#161a1f; border:1px solid #2f3742;
                              border-radius:6px; padding:8px; color:#cfd6e0;
@@ -640,6 +673,11 @@ class MainWindow(QMainWindow):
         self.rate_timer.setInterval(1000)
         self.rate_timer.timeout.connect(self._update_rate)
         self.rate_timer.start()
+
+        # 10 秒自动采集的进度刷新（不依赖串口帧，避免没有数据时进度条卡住）
+        self.auto_timer = QTimer(self)
+        self.auto_timer.setInterval(100)
+        self.auto_timer.timeout.connect(self._auto_tick)
 
     # ---------------- 串口 ----------------
     def refresh_ports(self) -> None:
@@ -683,6 +721,7 @@ class MainWindow(QMainWindow):
         self.reset_btn.setEnabled(connected)
 
         if not connected:
+            self._cancel_auto_calibration("串口已断开")
             self.config_mode = False
             self.keepalive.stop()
             self.exit_btn.setEnabled(False)
@@ -729,8 +768,10 @@ class MainWindow(QMainWindow):
         self.scope.clear_trail()
         self._reset_mode_label()
         self.log("已发送进入配置模式，等待应答 0x90")
+        self._begin_auto_wait()
 
     def exit_config(self) -> None:
+        self._cancel_auto_calibration("已退出配置模式")
         self.send_cmd(FC_EXIT_CFG)
         self.keepalive.stop()
         self.config_mode = False
@@ -747,6 +788,168 @@ class MainWindow(QMainWindow):
             self.send_cmd(FC_ENTER_CFG, bytes([10]), quiet=True)
             self.log("保活：重发 0x10，避免固件 60s 自动退出配置模式")
 
+    # ---------------- 10 秒自动采集 ----------------
+    def _begin_auto_wait(self) -> None:
+        """已发 0x10：先等第一帧 0x02，收到后才开始 10 秒计时。
+
+        这样 10 秒一定对应配置模式下的真实 ADC 数据；没进配置模式时
+        会在 AUTO_WAIT_TIMEOUT 后给出明确失败原因，而不是傻等 10 秒。
+        """
+        self._cancel_auto_calibration()
+        self._auto_pending = True
+        self._enter_retry = 0
+        self._auto_wait_start = time.monotonic()
+
+        self.auto_progress.setRange(0, 0)          # 不确定进度：等待动画
+        self.auto_progress.setFormat("等待配置上报…")
+        self.auto_progress.setVisible(True)
+        self.auto_timer.start()
+
+        self.mode_label.setText("已发送进入配置模式，等待 0x90 / 第一帧 0x02…")
+        self.log(f"等待首帧配置上报 0x02（最多 {self.AUTO_WAIT_TIMEOUT:.0f} 秒）")
+
+    def _begin_auto_collection(self, frame: dict) -> None:
+        """收到第一帧 0x02：以该帧为中位，开始 10 秒极值统计。"""
+        self._auto_pending = False
+        self._auto_active = True
+        self._auto_start = time.monotonic()
+        self._auto_samples = []
+        self._auto_mid = None
+
+        self.auto_progress.setRange(0, 100)
+        self.auto_progress.setValue(0)
+        self.auto_progress.setFormat("自动采集 %p%")
+
+        if not self._enter_ack_ok:
+            self.log("⚠ 未收到 0x90 应答，但已收到 0x02，按已进入配置模式处理")
+
+        self._on_auto_frame(frame)                 # 第一帧即中位
+        self.mode_label.setText(
+            "自动采集：请先保持摇杆居中（第一帧记为中位），"
+            "随后把摇杆推到 X/Y 各方向极限，持续 10 秒")
+        self.log("收到首帧 0x02，开始 10 秒自动采集")
+
+    def _fail_auto(self, message: str) -> None:
+        self._auto_pending = False
+        self._auto_active = False
+        self.auto_timer.stop()
+        self.auto_progress.setRange(0, 100)
+        self.auto_progress.setValue(0)
+        self.auto_progress.setFormat("自动采集失败")
+        self.mode_label.setText("自动采集失败：" + message)
+        self.log("自动采集失败：" + message)
+        self.statusBar().showMessage("自动采集失败：" + message, 8000)
+
+    def _cancel_auto_calibration(self, reason: str = "") -> None:
+        was_active = self._auto_active or self._auto_pending
+        self._auto_pending = False
+        self._auto_active = False
+        self._auto_samples = []
+        self._auto_mid = None
+        self._enter_ack_ok = False
+        self._enter_retry = 0
+        if hasattr(self, "auto_timer"):
+            self.auto_timer.stop()
+        if hasattr(self, "auto_progress"):
+            self.auto_progress.setRange(0, 100)
+            self.auto_progress.setValue(0)
+            self.auto_progress.setVisible(False)
+        if was_active and reason:
+            self.log(f"自动采集已取消：{reason}")
+
+    @Slot()
+    def _auto_tick(self) -> None:
+        if self._auto_pending:
+            elapsed = time.monotonic() - self._auto_wait_start
+            self.auto_progress.setFormat(f"等待配置上报 {elapsed:.1f}s")
+            if elapsed >= self.AUTO_WAIT_TIMEOUT:
+                if self._enter_ack_ok:
+                    self._fail_auto(
+                        "已收到 0x90，但 3 秒内没有收到 0x02；"
+                        "请确认遥控器固件会在配置模式发送配置上报帧")
+                elif self._enter_retry < self.ENTER_CFG_RETRIES:
+                    # LoRa 上电同步会短暂占用串口，第一帧 0x10 可能正好丢掉
+                    self._enter_retry += 1
+                    self.log(f"未收到 0x90，重发进入配置指令 0x10"
+                             f"（第 {self._enter_retry} 次）")
+                    self.send_cmd(FC_ENTER_CFG, bytes([10]), quiet=True)
+                    self._auto_wait_start = time.monotonic()
+                    self.auto_progress.setFormat("等待配置上报…")
+                else:
+                    # 多次 0x90 都没收到：大概率没进配置模式，恢复界面
+                    self.config_mode = False
+                    self.keepalive.stop()
+                    self.enter_btn.setEnabled(True)
+                    self.exit_btn.setEnabled(False)
+                    self._fail_auto(
+                        f"重发 {self.ENTER_CFG_RETRIES} 次后仍未收到 0x90/0x02；"
+                        f"请检查遥控器地址（当前 {self.addr_spin.value()}）、"
+                        "串口连接，确认遥控器已进入配置模式")
+            return
+
+        if not self._auto_active:
+            return
+
+        elapsed = time.monotonic() - self._auto_start
+        pct = min(100, int(elapsed * 100.0 / self.AUTO_CALIB_SECONDS))
+        self.auto_progress.setValue(pct)
+        self.mode_label.setText(
+            f"自动采集中 {elapsed:4.1f}s / {self.AUTO_CALIB_SECONDS:.0f}s"
+            f"（已收 {len(self._auto_samples)} 帧）：请把摇杆推到 X/Y 各方向极限")
+
+        if elapsed >= self.AUTO_CALIB_SECONDS:
+            self._finish_auto_calibration()
+
+    def _on_auto_frame(self, frame: dict) -> None:
+        """收到一帧 0x02：第一帧作为中位，其余帧全部参与极值统计。"""
+        if self._auto_mid is None:
+            self._auto_mid = (frame["x_f"], frame["y_f"])
+            self.x_mid.setValue(frame["x_f"])
+            self.y_mid.setValue(frame["y_f"])
+            self._refresh_scope_marks()
+            self.log(f"自动采集：中位已记录 X={frame['x_f']} Y={frame['y_f']}（第一帧）")
+
+        self._auto_samples.append((frame["x_f"], frame["y_f"]))
+
+    def _finish_auto_calibration(self) -> None:
+        self._auto_pending = False
+        self._auto_active = False
+        self.auto_timer.stop()
+
+        samples = self._auto_samples
+        mid = self._auto_mid
+        self._auto_samples = []
+        self._auto_mid = None
+        self.auto_progress.setValue(100)
+
+        if not samples or mid is None:
+            self._fail_auto("10 秒采集结束但没有有效 ADC 数据")
+            return
+
+        xs = [s[0] for s in samples]
+        ys = [s[1] for s in samples]
+        x_min, x_max = min(xs), max(xs)
+        y_min, y_max = min(ys), max(ys)
+
+        self.x_min.setValue(x_min)
+        self.x_max.setValue(x_max)
+        self.y_min.setValue(y_min)
+        self.y_max.setValue(y_max)
+        self.auto_progress.setFormat("自动采集完成")
+        self._refresh_scope_marks()
+        self.update_preview()
+        self._reset_mode_label()
+        self.log(f"自动采集完成：{len(samples)} 帧，中位 X={mid[0]} Y={mid[1]}；"
+                 f"X {x_min}~{x_max}，Y {y_min}~{y_max}")
+
+        if (mid[0] - x_min < CALIB_MIN_GAP or x_max - mid[0] < CALIB_MIN_GAP or
+                mid[1] - y_min < CALIB_MIN_GAP or y_max - mid[1] < CALIB_MIN_GAP):
+            self.log(f"⚠ 采集范围偏小：中位与最小/最大间距应大于 {CALIB_MIN_GAP}，"
+                     f"请确认摇杆已推到各方向极限")
+
+        self.statusBar().showMessage(
+            "自动采集完成，已填入 X/Y 最小值和最大值", 6000)
+
     # ---------------- 采点 ----------------
     def record_point(self, kind: str, count: int) -> None:
         if not self.connected:
@@ -755,6 +958,11 @@ class MainWindow(QMainWindow):
         if not self.config_mode:
             QMessageBox.warning(self, "不在配置模式",
                                 "标定点需要 ADC 原始值，请先点“进入配置模式”。")
+            return
+        if self._auto_pending or self._auto_active:
+            QMessageBox.information(self, "自动采集进行中",
+                                    "正在等待配置上报或自动采集 10 秒 ADC，"
+                                    "请等进度条结束后再手动记录。")
             return
 
         self._collect_kind = kind
@@ -854,6 +1062,16 @@ class MainWindow(QMainWindow):
         self.update_stats()
 
     def _show_ctrl(self, frame: dict) -> None:
+        # 配置模式下遥控器不应再发 0x01；如果收到，说明它已经退回正常模式
+        if self._enter_ack_ok and (self._auto_pending or self._auto_active):
+            self._cancel_auto_calibration("收到 0x01 控制帧，遥控器已退回正常模式")
+            self.config_mode = False
+            self.keepalive.stop()
+            self.enter_btn.setEnabled(self.connected)
+            self.exit_btn.setEnabled(False)
+            self._reset_mode_label()
+            self.log("⚠ 收到 0x01 控制帧：遥控器已退出配置模式，自动采集取消")
+
         self.readout.setText(
             f"<span style='color:#8b93a1'>控制帧 0x01</span><br>"
             f"X={frame['x']:+5d}　Y={frame['y']:+5d}　"
@@ -864,7 +1082,8 @@ class MainWindow(QMainWindow):
 
     def _show_report(self, frame: dict) -> None:
         key_bits = "".join("1" if frame["key"] & (1 << (4 - i)) else "0" for i in range(5))
-        dip_bits = "".join("1" if frame["dip"] & (1 << (6 - i)) else "0" for i in range(7))
+        # 当前硬件是 6 位拨码：bit5~bit0 依次显示为 TW6~TW1
+        dip_bits = "".join("1" if frame["dip"] & (1 << (5 - i)) else "0" for i in range(6))
         self.readout.setText(
             f"<span style='color:#8b93a1'>配置上报 0x02</span><br>"
             f"<b>原始 X {frame['x_raw']:4d}　Y {frame['y_raw']:4d}</b>　"
@@ -875,7 +1094,11 @@ class MainWindow(QMainWindow):
 
         self.scope.set_point(frame["x_raw"], frame["y_raw"])
 
-        if self._collect is not None:
+        if self._auto_pending:
+            self._begin_auto_collection(frame)
+        elif self._auto_active:
+            self._on_auto_frame(frame)
+        elif self._collect is not None:
             self._collect.append((frame["x_f"], frame["y_f"]))
             left = max(0, self._collect_need - len(self._collect))
             self.mode_label.setText(f"正在采集 {self._collect_kind} … 还需 {left} 帧")
@@ -891,9 +1114,11 @@ class MainWindow(QMainWindow):
 
         if fc == 0x90:
             if status == 0x00:
-                self.log("遥控器已进入配置模式（0x90 成功）")
+                self._enter_ack_ok = True
+                self.log("遥控器已进入配置模式（0x90 成功），等待首帧 0x02")
             else:
                 self.log(f"进入配置模式被拒绝：{text}")
+                self._cancel_auto_calibration("进入配置模式被拒绝")
                 self.config_mode = False
                 self.keepalive.stop()
                 self.enter_btn.setEnabled(True)
@@ -975,6 +1200,7 @@ class MainWindow(QMainWindow):
         self.log(f"⚠ {text}")
 
     def closeEvent(self, event) -> None:                # noqa: N802
+        self._cancel_auto_calibration()
         self.keepalive.stop()
         self.worker.stop()
         super().closeEvent(event)

@@ -108,8 +108,17 @@ static void Command_BuildInput(command_input_t *in)
 /* 启动/重启 USART1 的 DMA + 空闲中断接收，并关闭半传输中断 */
 static void Command_StartRx(void)
 {
-	if (HAL_UARTEx_ReceiveToIdle_DMA(&huart1, s_rxChunk, PROTO_RX_CHUNK) != HAL_OK) {
-		return;
+	HAL_StatusTypeDef st;
+
+	st = HAL_UARTEx_ReceiveToIdle_DMA(&huart1, s_rxChunk, PROTO_RX_CHUNK);
+	if (st != HAL_OK) {
+		/* LoRa AT 配置借用过串口，极端情况下 RxState 可能残留 BUSY；
+		   强制中止一次再重新挂起，避免后续配置模式指令永远收不到。 */
+		(void)HAL_UART_AbortReceive(&huart1);
+		st = HAL_UARTEx_ReceiveToIdle_DMA(&huart1, s_rxChunk, PROTO_RX_CHUNK);
+		if (st != HAL_OK) {
+			return;
+		}
 	}
 	/* 只关心"收满"和"空闲"两种事件，不要半传输 */
 	__HAL_DMA_DISABLE_IT(huart1.hdmarx, DMA_IT_HT);
@@ -407,7 +416,7 @@ static void Command_Dispatch(void)
 
 	switch (fc) {
 	case PROTO_FC_CTRL:                               /* 0x01 是上行帧，误收到就静默丢弃 */
-	case PROTO_FC_CFG_REPORT:                         /* 0x02 同理 */
+	case PROTO_FC_CFG_REPORT:                         /* 0x02 由本机发送（配置模式），收到只可能是回显，忽略 */
 		break;
 
 	case PROTO_FC_CTRL | PROTO_FC_ACK_MASK:          /* 0x81 控制应答 */
@@ -560,11 +569,16 @@ void Command_Poll(void)
 
 	Command_BuildInput(&in);
 
-	/* 地址跟随拨码实时变化：拨码全 0 时按地址 1 处理，避免整机无法通信 */
-	a = (uint8_t)(in.dip & 0x7FU);
+	/* 地址跟随拨码实时变化：当前 6 位拨码（bit0~5），全 0 时按地址 1 处理 */
+	a = (uint8_t)(in.dip & 0x3FU);
 	s_p.localAddr = (a == 0U) ? 1U : a;
 
 	Command_Parse(now);
+
+	/* 解析过程中可能发送了 0x90 并进入配置模式，HAL_GetTick() 可能已前进。
+	   这里重新取一次时间，避免用旧 now 去减更大的 txTick/lastDownTick，
+	   无符号减法下溢后被误判成"配置模式超时"而立即退出配置模式。 */
+	now = HAL_GetTick();
 
 #if DEBUG_PRINT_EN
 	if ((now - s_printTick) >= PRINT_TICK_MS) {
@@ -634,6 +648,8 @@ void Command_LoraUnlock(void)
 	s_p.pendingAck = 0U;
 	s_p.txTick      = HAL_GetTick();
 	s_frameLen      = 0U;
+	s_fifoHead      = 0U;     /* 丢掉 AT 配置期间可能混进来的字节 */
+	s_fifoTail      = 0U;
 	Command_StartRx();
 }
 

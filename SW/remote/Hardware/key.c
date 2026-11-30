@@ -33,7 +33,7 @@ static const gpio_pin_map_t keyPinMap[KEY_NUM] = {
 	{ SELECT_GPIO_Port, SELECT_Pin },   /* bit4 摇杆自带按键 */
 };
 
-/* 拨码引脚：按位顺序即 Key_GetDip() 的位序 */
+/* 拨码引脚：按位顺序即 Key_GetDip() 的位序（当前硬件为 6 档，TW7 预留） */
 static const gpio_pin_map_t dipPinMap[DIP_NUM] = {
 	{ TW1_GPIO_Port, TW1_Pin },   /* bit0 */
 	{ TW2_GPIO_Port, TW2_Pin },   /* bit1 */
@@ -41,7 +41,6 @@ static const gpio_pin_map_t dipPinMap[DIP_NUM] = {
 	{ TW4_GPIO_Port, TW4_Pin },   /* bit3 */
 	{ TW5_GPIO_Port, TW5_Pin },   /* bit4 */
 	{ TW6_GPIO_Port, TW6_Pin },   /* bit5 */
-	{ TW7_GPIO_Port, TW7_Pin },   /* bit6 */
 };
 
 static uint8_t   s_keyValue = 0U;

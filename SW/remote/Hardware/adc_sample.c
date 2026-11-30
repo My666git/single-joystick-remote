@@ -86,8 +86,8 @@ void Adc_Poll(void)
 	}
 	lastTick = now;
 
-	s_rawX    = s_dmaBuf[ADC_CH_X];
-	s_rawY    = s_dmaBuf[ADC_CH_Y];
+	s_rawY    = s_dmaBuf[ADC_CH_X];
+	s_rawX    = s_dmaBuf[ADC_CH_Y];
 	s_rawVbat = s_dmaBuf[ADC_CH_VBAT];
 
 	/* 去极值平均滤波：窗口 ADCBUFSIZE(10)，去掉最大最小后取 8 个的平均 */

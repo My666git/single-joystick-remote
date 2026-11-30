@@ -190,7 +190,7 @@ static bool Lora_WriteAddr(uint8_t id)
 /* ===================== 对外接口 ===================== */
 uint8_t Lora_IdFromDip(uint8_t dip)
 {
-	uint8_t id = (uint8_t)(dip & 0x7FU);
+	uint8_t id = (uint8_t)(dip & 0x3FU);   /* 当前 6 位拨码：bit0~5 */
 
 	if (id < LORA_ID_MIN) {
 		id = LORA_ID_MIN;

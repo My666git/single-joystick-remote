@@ -7,7 +7,7 @@
   *         整帧长度 = LEN + 6，CRC 为 MODBUS CRC16（低字节先发）
   *         协议全文见 Doc/通信协议_单摇杆遥控器_V1.1.md
   *
-  * 地址：直接取拨码开关 TW1~TW7 的值（dip & 0x7F），全 0 时按 1 处理。
+  * 地址：直接取拨码开关 TW1~TW6 的值（当前 6 位，dip & 0x3F，1~63），全 0 时按 1 处理。
   * 电量：毫伏（uint16），不是百分比。
  * 0x81 控制应答数据域：状态(1 字节) + AGV 工作模式(1 字节)，
  *   模式 1=自动、2=手动、3=定距，0=未知。
@@ -88,7 +88,7 @@ typedef struct {
 	int16_t  joyY;        /* 已标定 Y */
 	uint16_t vbatMv;      /* 电池电压，毫伏 */
 	uint8_t  key;         /* 按键位图 bit0~3=SW1~SW4，bit4=摇杆按键 */
-	uint8_t  dip;         /* 拨码开关值 0~127 */
+	uint8_t  dip;         /* 拨码开关值 0~63（当前 6 位拨码） */
 	uint16_t rawX;        /* 摇杆 X 原始 ADC 值 */
 	uint16_t rawY;        /* 摇杆 Y 原始 ADC 值 */
 	int16_t  filtX;       /* 摇杆 X 滤波后的 ADC 值 */
@@ -118,7 +118,7 @@ void Command_Poll(void);
 /* 当前是否处于配置模式（标定模式） */
 bool Command_IsConfigMode(void);
 
-/* 当前地址（拨码值 & 0x7F，全 0 时返回 1） */
+/* 当前地址（6 位拨码值 & 0x3F，全 0 时返回 1） */
 uint8_t Command_GetAddress(void);
 
 /* 最近一次 0x81 应答中的 AGV 工作模式（PROTO_AGV_MODE_xxx，未知返回 0） */
