@@ -59,6 +59,13 @@
 #define PROTO_AGV_MODE_MANUAL     2U      /* 手动：LED2 常亮 */
 #define PROTO_AGV_MODE_FIXED      3U      /* 定距 */
 
+/* ===================== LoRa 定点传输 ===================== */
+/* 模块处于定点模式时，每包串口数据前必须加 3 字节：
+   目标地址高 + 目标地址低 + 目标信道。
+   目标地址取拨码地址（与协议地址一致，0 按 1 处理）。 */
+#define LORA_TARGET_CHANNEL       2U      /* 目标信道固定为 2 */
+#define LORA_PREFIX_LEN           3U      /* 定点头长度：ADDH + ADDL + CH */
+
 /* ===================== 时序与容量 ===================== */
 #define PROTO_CTRL_PERIOD_MS      100U    /* 控制帧周期 */
 #define PROTO_ACK_TIMEOUT_MS       50U    /* 应答超时 */

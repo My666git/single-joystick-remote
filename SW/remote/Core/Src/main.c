@@ -89,7 +89,7 @@ int main(void)
   SystemClock_Config();
 
   /* USER CODE BEGIN SysInit */
-
+ 
   /* USER CODE END SysInit */
 
   /* Initialize all configured peripherals */
@@ -100,7 +100,7 @@ int main(void)
   /* USER CODE BEGIN 2 */
   /* LED 初始化，LED1 作运行指示灯(1Hz 闪烁) */
   Led_Init();
-  Led_SetAction(LED_1, ALWAYS_OFF);
+  Led_SetAction(LED_1, ALWAYS_ON);
 
   /* 按键 / 拨码初始化（摇杆自带按键在 CubeMX 里无上下拉，这里补内部上拉） */
   Key_Init();

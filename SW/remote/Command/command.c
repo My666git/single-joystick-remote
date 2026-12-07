@@ -9,7 +9,9 @@
   *   半传输(HT)中断在挂起后立刻关闭，避免收一半就触发回调。
   *   解析在 main 循环里做，不在中断里做（标定要写 Flash，绝不能放中断）。
   *
-  * 发送链路：按用户要求直接 HAL_UART_Transmit 阻塞发送，一帧一次调用。
+  * 发送链路：HAL_UART_Transmit 阻塞发送，一帧一次调用。
+  *   模块已切到 LoRa 定点传输模式，每帧前加 3 字节：
+  *   [目标地址高][目标地址低][目标信道]，目标地址取拨码地址，信道见 LORA_TARGET_CHANNEL。
   ******************************************************************************
   */
 
@@ -64,8 +66,8 @@ static uint8_t  s_frameBuf[PROTO_FRAME_MAX];/* 解析中累积的当前帧 */
 static uint16_t s_frameLen = 0U;
 static uint32_t s_lastByteTick = 0U;
 
-static uint8_t  s_txFrame[PROTO_FRAME_MAX]; /* 组帧缓冲 */
-static uint8_t  s_lastTxFrame[PROTO_FRAME_MAX]; /* 上一帧已发出的内容，用于滤自回显 */
+static uint8_t  s_txFrame[LORA_PREFIX_LEN + PROTO_FRAME_MAX]; /* LoRa 定点头 + 协议帧 */
+static uint8_t  s_lastTxFrame[PROTO_FRAME_MAX]; /* 上一帧协议内容（不含定点头），用于滤自回显 */
 static uint16_t s_lastTxLen = 0U;
 
 #if DEBUG_PRINT_EN
@@ -170,26 +172,35 @@ static void Command_Send(uint8_t fc, uint8_t seq, const uint8_t *data, uint8_t d
 	uint8_t  len   = (uint8_t)(dataLen + 2U);   /* LEN = 功能码 + SEQ + 数据域 */
 	uint16_t total = (uint16_t)(len + 6U);      /* 整帧 = LEN + 6 */
 	uint16_t crc;
+	uint16_t target = (uint16_t)s_p.localAddr;    /* 目标地址 = 当前拨码地址 */
+	uint8_t *f     = &s_txFrame[LORA_PREFIX_LEN]; /* 协议帧放在 LoRa 定点头之后 */
 
-	s_txFrame[0] = PROTO_HEAD0;
-	s_txFrame[1] = PROTO_HEAD1;
-	s_txFrame[2] = s_p.localAddr;
-	s_txFrame[3] = len;
-	s_txFrame[4] = fc;
-	s_txFrame[5] = seq;
+	/* LoRa 定点传输头：目标地址高 + 目标地址低 + 目标信道。
+	   目标地址直接取当前拨码地址（s_p.localAddr 已把 0 按 1 处理）。 */
+	s_txFrame[0] = (uint8_t)(target >> 8);        /* 地址高字节（拨码 6 位，通常为 0） */
+	s_txFrame[1] = (uint8_t)(target & 0xFFU);     /* 地址低字节 */
+	s_txFrame[2] = LORA_TARGET_CHANNEL;
+
+	f[0] = PROTO_HEAD0;
+	f[1] = PROTO_HEAD1;
+	f[2] = s_p.localAddr;
+	f[3] = len;
+	f[4] = fc;
+	f[5] = seq;
 	if (dataLen > 0U && data != NULL) {
-		memcpy(&s_txFrame[6], data, dataLen);
+		memcpy(&f[6], data, dataLen);
 	}
 
-	crc = usMBCRC16(s_txFrame, (unsigned short)(4U + len));
-	s_txFrame[4U + len] = (uint8_t)(crc & 0xFFU);         /* CRC 低字节先发 */
-	s_txFrame[5U + len] = (uint8_t)((crc >> 8) & 0xFFU);
+	crc = usMBCRC16(f, (unsigned short)(4U + len));
+	f[4U + len] = (uint8_t)(crc & 0xFFU);         /* CRC 低字节先发 */
+	f[5U + len] = (uint8_t)((crc >> 8) & 0xFFU);
 
-	/* 记录本帧内容：接收时逐字节比对，滤掉 485 自动收发模块的回显 */
-	memcpy(s_lastTxFrame, s_txFrame, total);
+	/* 只记录协议帧（不含定点头）：接收时逐字节比对，滤掉 485 回显 */
+	memcpy(s_lastTxFrame, f, total);
 	s_lastTxLen = total;
 
-	(void)HAL_UART_Transmit(&huart1, s_txFrame, total, 20U);
+	(void)HAL_UART_Transmit(&huart1, s_txFrame,
+	                        (uint16_t)(LORA_PREFIX_LEN + total), 20U);
 	s_p.txTick = HAL_GetTick();
 	s_stats.txCnt++;
 }
@@ -468,6 +479,7 @@ static void Command_Dispatch(void)
 			Command_SendAck(PROTO_FC_EXIT_CFG, seq, PROTO_ST_OK);
 			Command_LeaveConfig();
 		}
+		Led_SetAction(LED_1, ALWAYS_ON);
 		break;
 
 	case PROTO_FC_WRITE_CALIB: {                      /* 0x20 写标定参数 */

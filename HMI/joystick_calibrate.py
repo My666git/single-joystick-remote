@@ -557,7 +557,7 @@ class MainWindow(QMainWindow):
         self.deadzone.setValue(30)
         self.deadzone.setToolTip("30 = 3%：摇杆回中时输出 0，用来吞掉电位器误差")
         self.deadzone.valueChanged.connect(self._refresh_scope_marks)
-        self.deadzone.valueChanged.connect(self.update_preview)
+        # self.deadzone.valueChanged.connect(self.update_preview)
         grid.addWidget(self.deadzone, 6, 1)
         grid.addWidget(QLabel("推荐 30"), 6, 2)
         right.addWidget(point_box)
