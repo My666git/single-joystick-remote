@@ -63,6 +63,48 @@ void SystemClock_Config(void);
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
 
+/* LED1 的三种状态（同一颗灯，按优先级抢用）：
+ *   0 = 常亮（正常供电运行）
+ *   1 = 1Hz 闪烁（电池剩余电量 <= 30%，提醒充电）
+ *   2 = 100ms 快闪（处于配置/标定模式）
+ * 只在状态变化时下发动作，否则每轮都调用 Led_SetActionEx() 会把闪烁计时清零、灯就不闪了。
+ */
+#define APP_LED1_NORMAL     0U
+#define APP_LED1_LOW_BAT    1U
+#define APP_LED1_CONFIG     2U
+
+static void App_UpdateLeds(void)
+{
+	static uint8_t s_last = 0xFFU;   /* 0xFF = 还没设过，保证第一次一定下发 */
+	uint8_t want;
+
+	if (Command_IsConfigMode()) {
+		want = APP_LED1_CONFIG;
+	} else if (Adc_IsVbatLow()) {
+		want = APP_LED1_LOW_BAT;
+	} else {
+		want = APP_LED1_NORMAL;
+	}
+
+	if (want == s_last) {
+		return;
+	}
+	s_last = want;
+
+	switch (want) {
+	case APP_LED1_CONFIG:
+		Led_SetActionEx(LED_1, FLICKER, 100U, 0U);    /* 快闪：正处配置模式 */
+		break;
+	case APP_LED1_LOW_BAT:
+		Led_SetActionEx(LED_1, FLICKER, 1000U, 0U);   /* 1Hz 慢闪：电量不足，该充电了 */
+		break;
+	case APP_LED1_NORMAL:
+	default:
+		Led_SetAction(LED_1, ALWAYS_ON);              /* 常亮：供电正常 */
+		break;
+	}
+}
+
 /* USER CODE END 0 */
 
 /**
@@ -98,9 +140,9 @@ int main(void)
   MX_ADC1_Init();
   MX_USART1_UART_Init();
   /* USER CODE BEGIN 2 */
-  /* LED 初始化，LED1 作运行指示灯(1Hz 闪烁) */
+  /* LED 初始化。LED1 = 运行/电量/配置模式指示，LED2 = AGV 工作模式，LED3 = 通信状态，
+     三颗灯的动作分别由 App_UpdateLeds()（LED1）与 command.c（LED2/LED3）维护 */
   Led_Init();
-  Led_SetAction(LED_1, ALWAYS_ON);
 
   /* 按键 / 拨码初始化（摇杆自带按键在 CubeMX 里无上下拉，这里补内部上拉） */
   Key_Init();
@@ -126,9 +168,10 @@ int main(void)
 
     /* USER CODE BEGIN 3 */
     Led_Control();   /* LED 闪烁/计数调度，内部 10ms 自计时 */
-    Adc_Poll();      /* ADC 采样滤波，内部 10ms 自计时 */
+    Adc_Poll();      /* ADC 采样滤波 + 电量估算，内部 10ms 自计时 */
     Key_Poll();      /* 按键/拨码扫描，内部 20ms 自计时 */
     Command_Poll();  /* 通信协议：组帧/收发/100ms 节拍/应答判定 */
+    App_UpdateLeds();/* LED1：配置模式 > 低电提醒 > 常亮（状态变化时才下发） */
   /* USER CODE END 3 */
   }
 }

@@ -262,6 +262,26 @@ static void Command_SetAgvMode(uint8_t mode)
 	Led_SetAction(LED_2, (mode == PROTO_AGV_MODE_MANUAL) ? ALWAYS_ON : ALWAYS_OFF);
 }
 
+/* ===================== 通信状态指示（LED3） ===================== */
+/* 判定依据：只要收到一条"地址是本机、CRC 正确"的帧，就认为链路正常；
+   正常模式下连续 PROTO_LOST_CNT 次控制帧没等到应答，就认为链路异常。
+   只在状态翻转时下发 LED 动作，避免每帧都重置闪烁相位。 */
+static bool s_linkOk = false;       /* true: 通信正常(LED3 闪烁)  false: 异常(熄灭) */
+
+static void Link_SetState(bool ok)
+{
+	if (ok == s_linkOk) {
+		return;
+	}
+	s_linkOk = ok;
+
+	if (ok) {
+		Led_SetActionEx(LED_3, FLICKER, PROTO_COMM_BLINK_MS, 0U);
+	} else {
+		Led_SetAction(LED_3, ALWAYS_OFF);
+	}
+}
+
 /* ===================== 链路状态 ===================== */
 static void Link_OnAckOk(void)
 {
@@ -274,6 +294,7 @@ static void Link_OnAckOk(void)
 	if (s_p.linkLost && s_p.recoverCnt >= PROTO_RECOVER_CNT) {
 		s_p.linkLost = false;
 	}
+	Link_SetState(true);      /* LED3 闪烁：链路正常 */
 }
 
 static void Link_OnAckFail(void)
@@ -288,6 +309,7 @@ static void Link_OnAckFail(void)
 		s_p.linkLost = true;
 		/* 失联后 AGV 模式已不可信：回到未知，LED2 熄灭 */
 		Command_SetAgvMode(PROTO_AGV_MODE_UNKNOWN);
+		Link_SetState(false);  /* LED3 熄灭：通信异常 */
 	}
 }
 
@@ -302,8 +324,8 @@ static void Command_EnterConfig(uint16_t periodMs)
 	s_p.lastDownTick = now;
 	s_p.txTick      = now;     /* 第一条上报从现在开始计时 */
 
-	/* LED1 由 1Hz 变 100ms 快闪，肉眼提示"处于配置模式" */
-	Led_SetActionEx(LED_1, FLICKER, 100U, 0U);
+	/* LED1 不在这里动：它由 main.c 统管（配置模式优先 > 低电提醒 > 常亮），
+	   靠 Command_IsConfigMode() 判断，避免两处抢同一个灯 */
 }
 
 static void Command_LeaveConfig(void)
@@ -313,8 +335,6 @@ static void Command_LeaveConfig(void)
 	s_p.lostCnt    = 0U;
 	s_p.recoverCnt = 0U;
 	s_p.txTick     = HAL_GetTick();   /* 下一个控制帧在 100ms 后发出 */
-
-	Led_SetAction(LED_1, FLICKER);    /* 恢复运行指示灯 */
 }
 
 /* ===================== 帧解析 ===================== */
@@ -420,6 +440,9 @@ static void Command_Dispatch(void)
 		return;
 	}
 
+	/* 到这里说明：是本机的帧、地址对、CRC 也对 → 链路是通的，LED3 开始闪（含配置模式） */
+	Link_SetState(true);
+
 	/* 3) 应答帧不算下行指令，但要刷新"对端还活着"的时间戳 */
 	if (fc >= PROTO_FC_ACK_MASK) {
 		s_p.lastDownTick = now;
@@ -479,7 +502,7 @@ static void Command_Dispatch(void)
 			Command_SendAck(PROTO_FC_EXIT_CFG, seq, PROTO_ST_OK);
 			Command_LeaveConfig();
 		}
-		Led_SetAction(LED_1, ALWAYS_ON);
+		/* LED1 由 main.c 按当前模式恢复，这里不碰 */
 		break;
 
 	case PROTO_FC_WRITE_CALIB: {                      /* 0x20 写标定参数 */
@@ -558,7 +581,9 @@ void Command_Init(void)
 	s_p.agvMode     = PROTO_AGV_MODE_UNKNOWN;
 	s_p.cfgPeriodMs = PROTO_CFG_PERIOD_DEF_MS;
 
+	s_linkOk = false;
 	Led_SetAction(LED_2, ALWAYS_OFF);   /* 未收到 AGV 模式前保持熄灭 */
+	Led_SetAction(LED_3, ALWAYS_OFF);   /* 未收到任何合法帧前，通信指示灯熄灭 */
 
 	s_fifoHead = 0U;
 	s_fifoTail = 0U;

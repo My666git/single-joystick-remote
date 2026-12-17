@@ -41,6 +41,93 @@ static CircleFilterIntBuf s_vbatFilter;
 static uint16_t s_rawX, s_rawY, s_rawVbat;
 static int      s_filtX, s_filtY, s_filtVbat;
 
+/* ===================== 电量估算 =====================
+ * 单节 18650（3.7V 标称 / 4.2V 满充 / 3.0V 放空）的典型开路电压-SOC 曲线。
+ * 表按电压降序排列，相邻两点之间线性插值。
+ * 注意：这是开路电压曲线，带载时会低几十 mV，所以判定加了 500ms 去抖 + 5% 回差。
+ */
+typedef struct {
+	uint16_t mv;
+	uint8_t  pct;
+} soc_point_t;
+
+static const soc_point_t s_socTable[] = {
+	{ 4200U, 100U },
+	{ 4100U,  95U },
+	{ 4060U,  90U },
+	{ 3980U,  80U },
+	{ 3920U,  70U },
+	{ 3870U,  60U },
+	{ 3820U,  50U },
+	{ 3790U,  40U },
+	{ 3750U,  30U },   /* 提醒充电点 */
+	{ 3680U,  20U },
+	{ 3550U,  10U },
+	{ 3400U,   5U },
+	{ 3000U,   0U },
+};
+
+#define SOC_TABLE_NUM  (sizeof(s_socTable) / sizeof(s_socTable[0]))
+
+static uint8_t s_vbatPct = 100U;   /* 最近一次估算的剩余电量(%) */
+static bool    s_vbatLow = false;  /* 低电标志（已去抖） */
+static uint16_t s_lowCnt = 0U;     /* 低电判定的连续次数 */
+static uint16_t s_okCnt  = 0U;     /* 恢复判定的连续次数 */
+
+/* 电压 -> 剩余电量(%)：查表 + 线性插值 */
+static uint8_t Soc_FromMv(uint16_t mv)
+{
+	uint16_t i;
+	uint32_t span;
+	uint32_t num;
+
+	if (mv >= s_socTable[0].mv) {
+		return 100U;
+	}
+	for (i = 1U; i < SOC_TABLE_NUM; i++) {
+		if (mv >= s_socTable[i].mv) {
+			span = (uint32_t)s_socTable[i - 1U].mv - (uint32_t)s_socTable[i].mv;
+			if (span == 0U) {
+				return s_socTable[i].pct;
+			}
+			num = ((uint32_t)mv - (uint32_t)s_socTable[i].mv) *
+			      (uint32_t)(s_socTable[i - 1U].pct - s_socTable[i].pct);
+			return (uint8_t)(s_socTable[i].pct + (uint8_t)(num / span));
+		}
+	}
+	return 0U;
+}
+
+/* 低电判定：<=30% 报警，>=35% 解除，两种翻转都要连续 500ms 才认 */
+static void Battery_UpdateLow(void)
+{
+	uint8_t pct = Soc_FromMv(Adc_GetVbatMv());
+
+	s_vbatPct = pct;
+
+	if (!s_vbatLow) {
+		if (pct <= VBAT_SOC_LOW_PCT) {
+			if (++s_lowCnt >= VBAT_LOW_DEBOUNCE_CNT) {
+				s_vbatLow = true;
+				s_lowCnt  = 0U;
+				s_okCnt   = 0U;
+			}
+		} else {
+			s_lowCnt = 0U;
+		}
+	} else {
+		if (pct >= VBAT_SOC_RECOVER_PCT) {
+			if (++s_okCnt >= VBAT_LOW_DEBOUNCE_CNT) {
+				s_vbatLow = false;
+				s_okCnt   = 0U;
+				s_lowCnt  = 0U;
+			}
+		} else {
+			s_okCnt = 0U;
+		}
+	}
+}
+
 /* 用初值预填滤波窗口，避免 CircleFilter 前 10 次把 BSS 里的 0 算进平均 */
 static void Filter_Preset(CircleFilterIntBuf *buf, int value)
 {
@@ -94,6 +181,8 @@ void Adc_Poll(void)
 	s_filtX    = CircleFilter(&s_joyXFilter, (int)s_rawX);
 	s_filtY    = CircleFilter(&s_joyYFilter, (int)s_rawY);
 	s_filtVbat = CircleFilter(&s_vbatFilter, (int)s_rawVbat);
+
+	Battery_UpdateLow();   /* 电量估算 + 低电判定（去抖后的结果给 LED1 用） */
 }
 
 uint16_t Adc_GetRawX(void)
@@ -133,4 +222,14 @@ uint16_t Adc_GetVbatMv(void)
 	mv = ((uint32_t)s_filtVbat * ADC_VREF_MV) / ADC_FULL_SCALE;
 	mv = (mv * VBAT_RATIO_NUM) / VBAT_RATIO_DEN;
 	return (uint16_t)mv;
+}
+
+uint8_t Adc_GetVbatPercent(void)
+{
+	return s_vbatPct;
+}
+
+bool Adc_IsVbatLow(void)
+{
+	return s_vbatLow;
 }
